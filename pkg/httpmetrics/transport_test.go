@@ -167,7 +167,7 @@ func TestGitHubRateLimitContextLabels(t *testing.T) {
 		}, nil
 	})
 
-	transport := instrumentGitHubRateLimits(stub)
+	transport := instrumentGitHubRateLimits(stub, nil)
 
 	ctx := t.Context()
 	ctx = WithGitHubAppID(ctx, 42)
@@ -212,7 +212,7 @@ func TestGitHubRateLimitContextLabels_NoContext(t *testing.T) {
 		}, nil
 	})
 
-	transport := instrumentGitHubRateLimits(stub)
+	transport := instrumentGitHubRateLimits(stub, nil)
 
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://api.github.com/repos/org2/repo/contents/file", nil)
 	if err != nil {
@@ -255,7 +255,7 @@ func TestGitHubRateLimit_EmitsAccessLog(t *testing.T) {
 	ctx = WithGitHubAppID(ctx, 42)
 	ctx = WithGitHubInstallationID(ctx, 1234)
 
-	transport := instrumentGitHubRateLimits(stub)
+	transport := instrumentGitHubRateLimits(stub, nil)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/repos/org/repo/contents/file.yaml", nil)
 	if err != nil {
@@ -305,8 +305,7 @@ func TestGitHubRateLimit_EmitsAccessLog(t *testing.T) {
 }
 
 // TestGitHubRateLimit_NoLogForNonGitHubHost locks in that the access log
-// fires only for api.github.com. Broadening to other hosts is a deliberate
-// later step — this guards against accidental cross-host emission.
+// fires only for api.github.com without an explicit Enterprise option.
 func TestGitHubRateLimit_NoLogForNonGitHubHost(t *testing.T) {
 	stub := roundTripFunc(func(_ *http.Request) (*http.Response, error) {
 		return &http.Response{
@@ -318,7 +317,7 @@ func TestGitHubRateLimit_NoLogForNonGitHubHost(t *testing.T) {
 	rec := &recordingHandler{}
 	ctx := clog.WithLogger(t.Context(), clog.New(rec))
 
-	transport := instrumentGitHubRateLimits(stub)
+	transport := instrumentGitHubRateLimits(stub, nil)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.gitlab.com/projects/foo/bar", nil)
 	if err != nil {
@@ -355,7 +354,7 @@ func TestGitHubRateLimit_LogIncludesRetryAfter(t *testing.T) {
 	rec := &recordingHandler{}
 	ctx := clog.WithLogger(t.Context(), clog.New(rec))
 
-	transport := instrumentGitHubRateLimits(stub)
+	transport := instrumentGitHubRateLimits(stub, nil)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/repos/org/repo", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -451,7 +450,7 @@ func TestGitHubRateLimit_Permission403IsNotARateLimit(t *testing.T) {
 	rec := &recordingHandler{}
 	ctx := clog.WithLogger(t.Context(), clog.New(rec))
 
-	transport := instrumentGitHubRateLimits(stub)
+	transport := instrumentGitHubRateLimits(stub, nil)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.github.com/repos/permission-org/repo/compare/a...b", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -795,7 +794,7 @@ func TestGitHubRateLimit_AccessLogBudgetFields(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			resp, err := instrumentGitHubRateLimits(stub).RoundTrip(req)
+			resp, err := instrumentGitHubRateLimits(stub, nil).RoundTrip(req)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -855,7 +854,7 @@ func TestGitHubRateLimit_WindowsAreSeparateSeries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := instrumentGitHubRateLimits(stub).RoundTrip(req); err != nil {
+		if _, err := instrumentGitHubRateLimits(stub, nil).RoundTrip(req); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -887,4 +886,178 @@ func TestGitHubRateLimit_WindowsAreSeparateSeries(t *testing.T) {
 	if !mGitHubRateLimitRemaining.Delete(labels(resetB)) {
 		t.Errorf("window %s series deleted before its reset", labels(resetB)["window"])
 	}
+}
+
+func TestWithGitHubEnterpriseAPI_InvalidBaseURL(t *testing.T) {
+	for _, base := range []string{
+		"github.example.com/api/v3", "https:///api/v3", "ftp://github.example.com/api/v3",
+		"https://user:password@github.example.com/api/v3", "https://github.example.com/api/v3?token=secret",
+		"https://github.example.com/api/v3?", "https://github.example.com/api/v3#fragment",
+		"https://github.example.com/api%2Fv3", "https://github.example.com/%",
+	} {
+		t.Run(base, func(t *testing.T) {
+			option, err := WithGitHubEnterpriseAPI(base)
+			if err == nil || option != nil {
+				t.Fatal("invalid API base must return an error and no option")
+			}
+			if strings.Contains(err.Error(), base) {
+				t.Fatal("validation error exposes the supplied URL")
+			}
+		})
+	}
+}
+
+func TestGitHubAPIPath_Enterprise(t *testing.T) {
+	const base = "https://github.example.com/api/v3/"
+	for _, tc := range []struct{ name, base, target, path string }{
+		{"rest", base, base + "repos/org/repo", "/repos/org/repo"},
+		{"installation", base, base + "app/installations/42/access_tokens", "/app/installations/42/access_tokens"},
+		{"graphql", base, "https://github.example.com/api/graphql", "/graphql"},
+		{"public-unchanged", base, "https://api.github.com/repos/org/repo", "/repos/org/repo"},
+		{"not-configured", "", base + "repos/org/repo", ""},
+		{"wrong-host", base, "https://github.example.com.evil/api/v3/repos/org/repo", ""},
+		{"wrong-prefix", base, "https://github.example.com/api/v30/repos/org/repo", ""},
+		{"web-path", base, "https://github.example.com/repos/org/repo", ""},
+		{"wrong-scheme", base, "http://github.example.com/api/v3/repos/org/repo", ""},
+		{"wrong-port", base, "https://github.example.com:8443/api/v3/repos/org/repo", ""},
+		{"configured-port", "https://github.example.com:8443/api/v3", "https://github.example.com:8443/api/v3/orgs/org/installation", "/orgs/org/installation"},
+		{"proxy-prefix", "https://github.example.com/proxy/api/v3/", "https://github.example.com/proxy/api/v3/repos/org/repo", "/repos/org/repo"},
+		{"proxy-graphql", "https://github.example.com/proxy/api/v3/", "https://github.example.com/proxy/api/graphql", "/graphql"},
+		{"host-case", base, "https://GITHUB.EXAMPLE.COM/api/v3/repos/org/repo", "/repos/org/repo"},
+		{"base-path", base, strings.TrimSuffix(base, "/"), "/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opts metricsTransportOptions
+			if tc.base != "" {
+				option, err := WithGitHubEnterpriseAPI(tc.base)
+				if err != nil {
+					t.Fatal(err)
+				}
+				option(&opts)
+			}
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tc.target, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if path, matched := githubAPIPath(req, opts.githubAPI); path != tc.path || matched != (tc.path != "") {
+				t.Errorf("API path = %q, matched = %v; want %q", path, matched, tc.path)
+			}
+			if req.URL.String() != tc.target {
+				t.Fatal("request URL changed")
+			}
+		})
+	}
+}
+
+func TestTransport_GitHubEnterpriseRateLimitAttempts(t *testing.T) {
+	const secondaryBody = `{"message":"You have exceeded a secondary rate limit","documentation_url":"https://docs.github.com/en/enterprise-server@3.16/rest/using-the-rest-api/rate-limits-for-the-rest-api#about-secondary-rate-limits"}`
+	const permissionBody = `{"message":"Resource not accessible by integration"}`
+	for _, tc := range []struct {
+		name, remaining, body, kind string
+		status                      int
+		recover                     bool
+	}{
+		{"primary403", "0", `{"message":"API rate limit exceeded"}`, "primary", http.StatusForbidden, true},
+		{"primary429", "0", `{"message":"API rate limit exceeded"}`, "primary", http.StatusTooManyRequests, true},
+		{"secondary403", "99", secondaryBody, "secondary", http.StatusForbidden, true},
+		{"secondary429", "", secondaryBody, "secondary", http.StatusTooManyRequests, true},
+		{"permission403", "99", permissionBody, "", http.StatusForbidden, false},
+		{"permission-no-headers", "", permissionBody, "", http.StatusForbidden, false},
+		{"unrecognized429", "", `{"message":"Too many requests"}`, "", http.StatusTooManyRequests, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			option, err := WithGitHubEnterpriseAPI("https://github.example.com/api/v3/")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := WithGitHubInstallationID(WithGitHubAppID(t.Context(), 501), 502)
+			httpLabels := prometheus.Labels{"method": http.MethodGet, "host": "unbucketized", "service_name": serviceName, "revision_name": knativeRevisionName(), "ce_type": "", "path": "/repos/{org}/{repo}", "code": strconv.Itoa(tc.status)}
+			httpBefore := testutil.ToFloat64(mReqCount.With(httpLabels))
+			labels := prometheus.Labels{"resource": "core", "organization": tc.name, "app_id": "501", "installation_id": "502", "service_name": serviceName, "code": strconv.Itoa(tc.status)}
+			before := map[string]float64{}
+			for _, kind := range []string{"primary", "secondary"} {
+				labels["rate_limit_type"] = kind
+				before[kind] = testutil.ToFloat64(mGitHubRateLimitErrors.With(labels))
+			}
+			status, body := tc.status, tc.body
+			target := "https://github.example.com/api/v3/repos/" + tc.name + "/repo"
+			stub := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.String() != target {
+					t.Fatal("request URL changed")
+				}
+				headers := http.Header{}
+				headers.Set("X-RateLimit-Resource", "core")
+				headers.Set("Retry-After", "2")
+				if tc.remaining != "" {
+					headers.Set("X-RateLimit-Remaining", tc.remaining)
+				}
+				return &http.Response{StatusCode: status, Header: headers, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			transport := WrapTransport(stub, option, WithSkipBucketize(true))
+			attempts := 1
+			if tc.recover {
+				attempts = 2
+			}
+			for i := range attempts {
+				if i > 0 {
+					status, body = http.StatusOK, `{"ok":true}`
+				}
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, err := transport.RoundTrip(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if err != nil || string(data) != body || resp.StatusCode != status || resp.Header.Get("Retry-After") != "2" {
+					t.Fatalf("attempt response changed: status=%d body=%q error=%v", resp.StatusCode, data, err)
+				}
+				for _, kind := range []string{"primary", "secondary"} {
+					labels["rate_limit_type"] = kind
+					want := float64(0)
+					if kind == tc.kind {
+						want = 1
+					}
+					if got := testutil.ToFloat64(mGitHubRateLimitErrors.With(labels)) - before[kind]; got != want {
+						t.Errorf("after attempt %d, %s throttle count = %v, want %v", i+1, kind, got, want)
+					}
+				}
+				if got := testutil.ToFloat64(mReqCount.With(httpLabels)) - httpBefore; got != 1 {
+					t.Errorf("normalized HTTP path count = %v, want 1", got)
+				}
+			}
+		})
+	}
+}
+
+func TestTransport_GitHubEnterpriseAPIError(t *testing.T) {
+	option, err := WithGitHubEnterpriseAPI("https://github.example.com/api/v3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantErr := errors.New("connection reset by peer")
+	stub := roundTripFunc(func(_ *http.Request) (*http.Response, error) { return nil, wantErr })
+	rec := &recordingHandler{}
+	ctx := clog.WithLogger(t.Context(), clog.New(rec))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://github.example.com/api/v3/repos/error-org/repo", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := WrapTransport(stub, option).RoundTrip(req)
+	if resp != nil || !errors.Is(err, wantErr) {
+		t.Fatalf("transport result changed: response=%v error=%v", resp, err)
+	}
+	for _, record := range rec.records {
+		if record.Message == "github_api_call" {
+			attrs := recordAttrs(record)
+			if attrs["org"] != "error-org" || attrs["path_bucket"] != "/repos/{org}/{repo}" {
+				t.Errorf("incorrect error attribution: %v", attrs)
+			}
+			return
+		}
+	}
+	t.Fatal("no GitHub API transport-error log")
 }

@@ -3,6 +3,34 @@
 This package provides HTTP metrics, tracing, and optional serving-revision
 metadata for Cloud Run services.
 
+## GitHub Enterprise API metrics
+
+Public GitHub metrics are enabled by default. Opt in to Enterprise API metrics
+and access logs using the client's API base URL:
+
+```go
+option, err := httpmetrics.WithGitHubEnterpriseAPI("https://github.example.com/api/v3/")
+if err != nil {
+    return err
+}
+transport := httpmetrics.WrapTransport(http.DefaultTransport, option)
+```
+
+Matching includes scheme, host, port and API path prefix; `/api/v3` also enables
+the corresponding `/api/graphql` endpoint. Prefixes are removed from metric
+paths and organization labels, not requests or raw access-log paths. Public
+GitHub, unconfigured hosts and existing metric names/labels remain unchanged.
+
+`github_rate_limit_errors_total` counts recognized primary/secondary throttles,
+not ordinary permission 403s. Unrecognized errors remain in
+`http_client_request_count`, so a zero precise counter is not proof of no
+throttling. `github_retry_after_seconds` records recognized retry delays.
+
+Wrap beneath the caller's retry layer to count attempts followed by success.
+Requests, credentials and retry policy are unchanged. Consumers such as OctoSTS
+must wire this option explicitly. Configure `SetBuckets` separately if generic
+HTTP metrics need a dedicated host label instead of `other`.
+
 ## Serving-revision metadata
 
 The revision helpers attach `x-chainguard-revision` to HTTP response headers or

@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -164,6 +165,7 @@ type MetricsTransport struct {
 type metricsTransportOptions struct {
 	skipBucketize bool
 	propagate     bool
+	githubAPI     *url.URL
 }
 
 type TransportOption func(*metricsTransportOptions)
@@ -185,6 +187,43 @@ func WithTracePropagation(propagate bool) TransportOption {
 	return func(opts *metricsTransportOptions) {
 		opts.propagate = propagate
 	}
+}
+
+// WithGitHubEnterpriseAPI enables instrumentation for an absolute HTTP(S) API
+// base URL, without changing requests, retries or public GitHub instrumentation.
+func WithGitHubEnterpriseAPI(baseURL string) (TransportOption, error) {
+	base, err := url.Parse(baseURL)
+	if err != nil || (base.Scheme != "https" && base.Scheme != "http") ||
+		base.Hostname() == "" || base.User != nil || base.RawQuery != "" ||
+		base.ForceQuery || base.Fragment != "" || base.RawPath != "" {
+		return nil, fmt.Errorf("invalid GitHub Enterprise API base URL")
+	}
+	base.Path = strings.TrimRight(base.Path, "/")
+	return func(opts *metricsTransportOptions) {
+		opts.githubAPI = base
+	}, nil
+}
+
+func githubAPIPath(r *http.Request, enterprise *url.URL) (string, bool) {
+	if r.URL.Host == "api.github.com" {
+		return r.URL.Path, true
+	}
+	if enterprise == nil || r.URL.Scheme != enterprise.Scheme ||
+		!strings.EqualFold(r.URL.Host, enterprise.Host) {
+		return "", false
+	}
+	if strings.HasSuffix(enterprise.Path, "/api/v3") &&
+		r.URL.Path == strings.TrimSuffix(enterprise.Path, "/v3")+"/graphql" {
+		return "/graphql", true
+	}
+	path, matched := strings.CutPrefix(r.URL.Path, enterprise.Path)
+	if !matched || (path != "" && path[0] != '/') {
+		return "", false
+	}
+	if path == "" {
+		path = "/"
+	}
+	return path, true
 }
 
 // noopPropagator injects nothing, so otelhttp records the client span but writes
@@ -213,7 +252,8 @@ func WrapTransport(t http.RoundTripper, opts ...TransportOption) http.RoundTripp
 							otelOpts...,
 						),
 					),
-				), topts.skipBucketize,
+					topts.githubAPI,
+				), topts.skipBucketize, topts.githubAPI,
 			),
 		),
 		inner: t,
@@ -276,15 +316,15 @@ func useGoogClientTraceparent(next http.RoundTripper) promhttp.RoundTripperFunc 
 	}
 }
 
-func instrumentRequest(next http.RoundTripper, skipBucketize bool) promhttp.RoundTripperFunc {
+func instrumentRequest(next http.RoundTripper, skipBucketize bool, enterprise *url.URL) promhttp.RoundTripperFunc {
 	return func(r *http.Request) (*http.Response, error) {
 		start := time.Now()
 
 		host := bucketize(r.Context(), r.URL.Host, skipBucketize)
 
 		path := ""
-		if r.URL.Host == "api.github.com" {
-			path = bucketizeGitHubPath(r.URL.Path)
+		if apiPath, ok := githubAPIPath(r, enterprise); ok {
+			path = bucketizeGitHubPath(apiPath)
 		}
 
 		baseLabels := prometheus.Labels{
@@ -445,11 +485,12 @@ func extractOrgFromGitHubURL(path string) string {
 
 // instrumentGitHubRateLimits is a promhttp.RoundTripperFunc that records GitHub rate limit metrics.
 // See https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api?apiVersion=2022-11-28
-func instrumentGitHubRateLimits(next http.RoundTripper) promhttp.RoundTripperFunc {
+func instrumentGitHubRateLimits(next http.RoundTripper, enterprise *url.URL) promhttp.RoundTripperFunc {
 	return func(r *http.Request) (*http.Response, error) {
 		start := time.Now()
 		var conn remoteAddr
-		if r.URL.Host == "api.github.com" {
+		apiPath, isGitHub := githubAPIPath(r, enterprise)
+		if isGitHub {
 			r = r.WithContext(httptrace.WithClientTrace(r.Context(), &httptrace.ClientTrace{GotConn: conn.record}))
 		}
 		resp, err := next.RoundTrip(r)
@@ -459,14 +500,14 @@ func instrumentGitHubRateLimits(next http.RoundTripper) promhttp.RoundTripperFun
 			resp.Header.Del(CacheResultHeader)
 		}
 		if err != nil {
-			if r.URL.Host == "api.github.com" {
+			if isGitHub {
 				clog.InfoContext(r.Context(), "github_api_call",
 					"method", r.Method,
 					"path_raw", r.URL.Path,
-					"path_bucket", bucketizeGitHubPath(r.URL.Path),
+					"path_bucket", bucketizeGitHubPath(apiPath),
 					"error_label", mapErrorToLabel(err),
 					"duration_ms", time.Since(start).Milliseconds(),
-					"org", extractOrgFromGitHubURL(r.URL.Path),
+					"org", extractOrgFromGitHubURL(apiPath),
 					"remote_ip", conn.ip(),
 					"ce_type", r.Header.Get(CeTypeHeader),
 					"service_name", serviceName,
@@ -475,14 +516,14 @@ func instrumentGitHubRateLimits(next http.RoundTripper) promhttp.RoundTripperFun
 			}
 			return resp, err
 		}
-		if r.URL.Host == "api.github.com" {
+		if isGitHub {
 			resource := resp.Header.Get("X-RateLimit-Resource")
 			if resource == "" {
 				resource = "unknown"
 			}
 
 			// Extract organization from the request URL
-			organization := extractOrgFromGitHubURL(r.URL.Path)
+			organization := extractOrgFromGitHubURL(apiPath)
 
 			// Read caller-supplied app/installation IDs from the request context.
 			// These are set by callers via WithGitHubAppID and WithGitHubInstallationID.
@@ -583,7 +624,7 @@ func instrumentGitHubRateLimits(next http.RoundTripper) promhttp.RoundTripperFun
 			logAttrs := []any{
 				"method", r.Method,
 				"path_raw", r.URL.Path,
-				"path_bucket", bucketizeGitHubPath(r.URL.Path),
+				"path_bucket", bucketizeGitHubPath(apiPath),
 				"status_code", resp.StatusCode,
 				"duration_ms", time.Since(start).Milliseconds(),
 				"org", organization,
